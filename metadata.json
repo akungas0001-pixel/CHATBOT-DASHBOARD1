@@ -1,0 +1,6 @@
+{
+  "name": "AI Chatbot Dashboard & Asset Manager",
+  "description": "Dashboard for monitoring AI chatbot history, managing system prompts, and organizing customer assets like images and Google Drive links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
