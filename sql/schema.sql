@@ -34,3 +34,17 @@ CREATE TABLE IF NOT EXISTS customer_assets (
   description TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Table untuk user n8n
+CREATE TABLE IF NOT EXISTS n8n_users (
+  id SERIAL PRIMARY KEY,
+  user_id TEXT UNIQUE NOT NULL,
+  user_name TEXT NOT NULL,
+  password TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Demo user untuk testing
+INSERT INTO n8n_users (user_id, user_name, password) 
+VALUES ('admin', 'Demo Admin', 'admin')
+ON CONFLICT (user_id) DO NOTHING;

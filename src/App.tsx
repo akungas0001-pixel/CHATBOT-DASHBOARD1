@@ -17,21 +17,56 @@ import {
   User,
   Bug,
   CheckCircle2,
-  Copy,
+  Copy, LogOut,
   Video,
   PauseCircle,
   Maximize,
   Minimize,
   X
 } from 'lucide-react';
-import { supabase } from './lib/supabase';
-import { ChatHistory, ChatStatus, PromptSetting, CustomerAsset } from './types';
+import { supabase } from './lib/supabase'; // Ensure supabase is imported
+import { ChatHistory, ChatStatus, PromptSetting, CustomerAsset, N8nUser } from './types'; // Added N8nUser
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import LoginPage from './LoginPage';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
+
+// Helper to parse combined session identifier of format "{userId}-{sessionId}".
+function parseSessionKey(value?: string | null) {
+  if (!value) return { userId: null as string | null, sessionId: null as string | null };
+
+  const idx = value.indexOf('-');
+  if (idx === -1) return { userId: null as string | null, sessionId: value };
+
+  return {
+    userId: value.substring(0, idx) || null,
+    sessionId: value.substring(idx + 1) || null,
+  };
+}
+
+function normalizeSessionId(value?: string | null) {
+  return parseSessionKey(value).sessionId;
+}
+
+function normalizeSessionEntry<T extends { session_id?: string | null; user_id?: string | null }>(entry: T) {
+  const parsed = parseSessionKey(entry.session_id);
+  return {
+    ...entry,
+    session_id: parsed.sessionId ?? entry.session_id,
+    user_id: entry.user_id || parsed.userId || null,
+  } as T;
+}
+
+function sessionQueryCondition(sessionId: string) {
+  return `session_id.eq.${sessionId},session_id.like.%-${sessionId}`;
+}
+
+// Default user id to treat as 'shared' with records that have no explicit user_id
+const DEFAULT_USER_ID = '922103557653880';
+const SESSION_STORAGE_KEY = 'chatbot-dashboard-current-user';
 
 // --- Fake Data for Demo Mode ---
 const DEMO_HISTORY: ChatHistory[] = [
@@ -76,12 +111,158 @@ export default function App() {
   const [toDate, setToDate] = useState(todayStr);
   const [monitorStatusFilter, setMonitorStatusFilter] = useState<string | null>(null);
 
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [currentUser, setCurrentUser] = useState<N8nUser | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginLoading, setLoginLoading] = useState(false);
+
+  useEffect(() => {
+    const saved = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!saved) return;
+
+    try {
+      const parsed = JSON.parse(saved) as Partial<N8nUser>;
+      if (parsed?.user_id && parsed?.user_name) {
+        setCurrentUser({
+          id: parsed.id ?? 0,
+          user_id: parsed.user_id,
+          user_name: parsed.user_name,
+        });
+        setIsLoggedIn(true);
+      }
+    } catch (error) {
+      console.warn('Failed to restore session:', error);
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  }, []);
+
+  const saveSession = (user: N8nUser) => {
+    window.localStorage.setItem(
+      SESSION_STORAGE_KEY,
+      JSON.stringify({ id: user.id, user_id: user.user_id, user_name: user.user_name })
+    );
+  };
+
+  const clearSession = () => {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  };
+
+  const handleLogin = async (userName: string, passwordInput: string) => {
+    setLoginLoading(true);
+    setLoginError(null);
+
+    if (isDemo) {
+      if (userName === 'admin' && passwordInput === 'admin') {
+        const demoUser = { id: 0, user_id: 'admin', user_name: 'Demo Admin' } as N8nUser;
+        setCurrentUser(demoUser);
+        setIsLoggedIn(true);
+        saveSession(demoUser);
+      } else {
+        setLoginError('Invalid user name or password.');
+      }
+      setLoginLoading(false);
+      return;
+    }
+
+    if (!supabase) {
+      setLoginError('Supabase client not initialized.');
+      setLoginLoading(false);
+      return;
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('n8n_users')
+        .select('*')
+        .eq('user_name', userName)
+        .single();
+
+      if (error || !data) {
+        setLoginError('Invalid user name or password.');
+      } else if (data.password !== passwordInput) {
+        setLoginError('Invalid user name or password.');
+      } else {
+        const user = data as N8nUser;
+        setCurrentUser(user);
+        setIsLoggedIn(true);
+        saveSession(user);
+      }
+    } catch (err: any) {
+      console.error('Login error:', err);
+      setLoginError(err.message || 'An unexpected error occurred during login.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    setIsLoggedIn(false);
+    setCurrentUser(null);
+    setLoginError(null);
+    clearSession();
+  };
+
   // Reset status filter when manually clicking monitoring tab
-  const handleTabChange = (tab: 'dashboard' | 'monitoring' | 'prompts' | 'assets') => {
-    if (tab === 'monitoring') setMonitorStatusFilter(null);
+  const handleTabChange = (tab: 'dashboard' | 'monitoring' | 'prompts' | 'assets', resetMonitorFilter = false) => {
+    if (tab === 'monitoring' && resetMonitorFilter) setMonitorStatusFilter(null);
     setActiveTab(tab);
   };
 
+  return (
+    <AnimatePresence mode="wait">
+      {!isLoggedIn ? (
+        <LoginPage key="login" onLogin={handleLogin} loading={loginLoading} error={loginError} />
+      ) : (
+        <MainAppContent
+          key="main-app"
+          activeTab={activeTab}
+          handleTabChange={handleTabChange}
+          isDemo={isDemo}
+          showDebug={showDebug}
+          setIsAskingForDebugPassword={setIsAskingForDebugPassword}
+          isAskingForDebugPassword={isAskingForDebugPassword}
+          debugPasswordInput={debugPasswordInput}
+          setDebugPasswordInput={setDebugPasswordInput}
+          setShowDebug={setShowDebug}
+          fromDate={fromDate}
+          toDate={toDate}
+          setFromDate={setFromDate}
+          setToDate={setToDate}
+          todayStr={todayStr}
+          monitorStatusFilter={monitorStatusFilter}
+          setMonitorStatusFilter={setMonitorStatusFilter}
+          currentUser={currentUser}
+          handleChangeUser={handleLogout}
+        />
+      )}
+    </AnimatePresence>
+  );
+}
+
+// Moved MainAppContent into a separate component for cleaner conditional rendering
+interface MainAppContentProps {
+  activeTab: 'dashboard' | 'monitoring' | 'prompts' | 'assets';
+  handleTabChange: (tab: 'dashboard' | 'monitoring' | 'prompts' | 'assets', resetMonitorFilter?: boolean) => void;
+  isDemo: boolean;
+  showDebug: boolean;
+  setIsAskingForDebugPassword: (val: boolean) => void;
+  isAskingForDebugPassword: boolean;
+  debugPasswordInput: string;
+  setDebugPasswordInput: (val: string) => void;
+  setShowDebug: (val: boolean) => void;
+  fromDate: string;
+  toDate: string;
+  setFromDate: (val: string) => void;
+  setToDate: (val: string) => void;
+  todayStr: string;
+  monitorStatusFilter: string | null;
+  setMonitorStatusFilter: (val: string | null) => void;
+  currentUser: N8nUser | null;
+  handleChangeUser: () => void;
+}
+
+function MainAppContent(props: MainAppContentProps) {
+  const { activeTab, handleTabChange, isDemo, showDebug, setIsAskingForDebugPassword, isAskingForDebugPassword, debugPasswordInput, setDebugPasswordInput, setShowDebug, fromDate, toDate, setFromDate, setToDate, todayStr, monitorStatusFilter, setMonitorStatusFilter, currentUser, handleChangeUser } = props;
   return (
     <div className="flex h-screen bg-slate-50 font-sans text-slate-900 overflow-hidden">
       {/* Sidebar */}
@@ -102,7 +283,7 @@ export default function App() {
           />
           <TabButton 
             active={activeTab === 'monitoring'} 
-            onClick={() => handleTabChange('monitoring')}
+            onClick={() => handleTabChange('monitoring', true)}
             icon={<MessageSquare size={18} />}
             label="Chat Monitoring" 
           />
@@ -200,6 +381,13 @@ export default function App() {
               </div>
             </div>
           )}
+          <button
+            onClick={handleChangeUser}
+            className="flex items-center gap-2 px-4 py-3 rounded-xl text-xs font-bold uppercase tracking-wider transition-all border bg-indigo-50 text-indigo-600 border-indigo-200 hover:bg-indigo-100"
+          >
+            <LogOut size={14} />
+            Logout
+          </button>
         </div>
       </nav>
 
@@ -216,9 +404,10 @@ export default function App() {
               setFromDate={setFromDate}
               setToDate={setToDate}
               todayStr={todayStr}
+              currentUser={currentUser} // Pass currentUser
               onNavigateToMonitoring={(status) => {
                 setMonitorStatusFilter(status);
-                setActiveTab('monitoring');
+                handleTabChange('monitoring', false);
               }}
             />
           )}
@@ -231,12 +420,13 @@ export default function App() {
               toDate={toDate}
               setFromDate={setFromDate}
               setToDate={setToDate}
+              currentUser={currentUser} // Pass currentUser
               statusFilter={monitorStatusFilter}
               setStatusFilter={setMonitorStatusFilter}
             />
           )}
-          {activeTab === 'prompts' && <PromptManager key="prompts" isDemo={isDemo} showDebug={showDebug} />}
-          {activeTab === 'assets' && <AssetManager key="assets" isDemo={isDemo} showDebug={showDebug} />}
+          {activeTab === 'prompts' && <PromptManager key="prompts" isDemo={isDemo} showDebug={showDebug} currentUser={currentUser} />}
+          {activeTab === 'assets' && <AssetManager key="assets" isDemo={isDemo} showDebug={showDebug} currentUser={currentUser} />}
         </AnimatePresence>
       </main>
     </div>
@@ -275,6 +465,7 @@ function DashboardHome({
   setFromDate, 
   setToDate, 
   todayStr,
+  currentUser,
   onNavigateToMonitoring 
 }: { 
   isDemo: boolean, 
@@ -283,7 +474,8 @@ function DashboardHome({
   toDate: string,
   setFromDate: (v: string) => void,
   setToDate: (v: string) => void,
-  todayStr: string,
+  todayStr: string, // This is already passed
+  currentUser: N8nUser | null, // Added currentUser prop
   onNavigateToMonitoring: (status: string | null) => void
 }) {
   const [stats, setStats] = useState({ totalChatToday: 0, closingsToday: 0, activeNow: 0, pausedCount: 0 });
@@ -291,12 +483,17 @@ function DashboardHome({
   const [debugData, setDebugData] = useState<any>(null);
 
   useEffect(() => {
+    const currentUserId = currentUser?.user_id || null;
     async function fetchStats() {
       if (isDemo) {
-        setStats({ totalChatToday: 12, closingsToday: 5, activeNow: 3 });
+        setStats({ totalChatToday: 12, closingsToday: 5, activeNow: 3, pausedCount: 1 });
         setDebugData({ mode: 'demo', DEMO_HISTORY, DEMO_STATUS });
         setLoading(false);
         return;
+      }
+      if (!supabase) {
+        setLoading(false);
+        return; // Cannot fetch without supabase
       }
 
       setLoading(true);
@@ -306,6 +503,12 @@ function DashboardHome({
 
         let historiesQuery = supabase!.from('n8n_chat_histories').select('*');
         let statusQuery = supabase!.from('n8n_chat_status').select('*');
+
+        // If logged in as the default combined user, include both explicit default-user rows and rows without a user prefix.
+        if (currentUserId && currentUserId !== DEFAULT_USER_ID) {
+          historiesQuery = historiesQuery.like('session_id', `${currentUserId}-%`);
+          statusQuery = statusQuery.eq('user_id', currentUserId);
+        }
 
         if (fromDate && fromDateValid) {
           const fromDateObj = new Date(fromDate);
@@ -324,21 +527,42 @@ function DashboardHome({
         // Fetch actual data
         const { data: convs } = await historiesQuery;
         const { data: statList } = await statusQuery;
-        const { data: liveActive } = await supabase!
+        const liveActiveResp = await supabase!
           .from('n8n_chat_status')
           .select('*')
           .not('status', 'in', '(closed,completed,paused)');
-        
-        // Conversations: unique session_id from history
-        const uniqueSessions = new Set(convs?.map(c => c.session_id)).size;
-        
+
+        const allConvs = (convs || []) as any[];
+        const allStats = (statList || []) as any[];
+
+        // When no user selected, include histories without user prefix and those for DEFAULT_USER_ID
+        const filteredConvs = allConvs.filter(c => {
+          const sessionId = normalizeSessionId(c.session_id);
+          const userId = parseSessionKey(c.session_id).userId;
+          if (currentUserId === DEFAULT_USER_ID) return userId === DEFAULT_USER_ID || userId === null;
+          return userId === currentUserId;
+        });
+
+        const filteredStats = allStats.filter(s => {
+          if (currentUserId === DEFAULT_USER_ID) return !s.user_id || s.user_id === DEFAULT_USER_ID;
+          return s.user_id === currentUserId;
+        });
+
+        const liveActive = (liveActiveResp?.data || []).filter((la: any) => {
+          if (currentUserId === DEFAULT_USER_ID) return !la.user_id || la.user_id === DEFAULT_USER_ID;
+          return la.user_id === currentUserId;
+        });
+
+        // Conversations: unique session_id from filtered history (use actual sessionId part)
+        const uniqueSessions = new Set(filteredConvs.map(c => normalizeSessionId(c.session_id) || c.session_id)).size;
+
         // Closings: status is 'closed' or 'completed' (case-insensitive)
-        const closings = statList?.filter(s => {
+        const closings = filteredStats.filter(s => {
           const st = s.status?.toString().toLowerCase();
           return st === 'closed' || st === 'completed';
         }).length || 0;
-        const active = liveActive?.length || 0;
-        const paused = statList?.filter(s => s.status?.toString().toLowerCase() === 'paused').length || 0;
+        const active = liveActive.length || 0;
+        const paused = filteredStats.filter(s => s.status?.toString().toLowerCase() === 'paused').length || 0;
 
         setStats({ 
           totalChatToday: uniqueSessions, 
@@ -348,7 +572,7 @@ function DashboardHome({
         });
 
         setDebugData({
-          filters: { fromDate, toDate, fromDateValid, toDateValid },
+          filters: { fromDate, toDate, fromDateValid, toDateValid, currentUserId },
           results: {
             conversationsCount: uniqueSessions,
             closingsCount: closings,
@@ -367,10 +591,10 @@ function DashboardHome({
         console.error(err);
       } finally {
         setLoading(false);
-      }
+      } 
     }
     fetchStats();
-  }, [isDemo, fromDate, toDate]);
+  }, [isDemo, fromDate, toDate, currentUser?.user_id]);
 
   const cards = [
     { label: 'Conversations', value: stats.totalChatToday, icon: <MessageSquare />, color: 'bg-indigo-600', shadow: 'shadow-indigo/20', status: null },
@@ -509,7 +733,8 @@ function ChatMonitoring({
   setFromDate,
   setToDate,
   statusFilter,
-  setStatusFilter
+  setStatusFilter,
+  currentUser
 }: { 
   isDemo: boolean, 
   showDebug: boolean,
@@ -517,7 +742,8 @@ function ChatMonitoring({
   toDate: string,
   setFromDate: (v: string) => void,
   setToDate: (v: string) => void,
-  statusFilter: string | null,
+  statusFilter: string | null, // This is already passed
+  currentUser: N8nUser | null, // Added currentUser prop
   setStatusFilter: (v: string | null) => void
 }) {
   const [history, setHistory] = useState<ChatHistory[]>([]);
@@ -525,12 +751,17 @@ function ChatMonitoring({
   const [loading, setLoading] = useState(true);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  
+  const currentUserId = currentUser?.user_id;
 
   useEffect(() => {
     async function fetchData() {
       if (isDemo) {
         setHistory(DEMO_HISTORY.map(h => ({ ...h, created_at: new Date().toISOString() })));
         setStatus(DEMO_STATUS);
+        // In demo mode, if DEMO_STATUS had user_id, we'd filter it here.
+        // For now, assuming DEMO_STATUS is generic.
+
         setLoading(false);
         return;
       }
@@ -540,6 +771,11 @@ function ChatMonitoring({
         let query = supabase!.from('n8n_chat_histories').select('*');
         let sQuery = supabase!.from('n8n_chat_status').select('*');
         
+        if (currentUserId && currentUserId !== DEFAULT_USER_ID) {
+          // History rows use combined session key "{userId}-{sessionId}", so filter by prefix
+          query = query.like('session_id', `${currentUserId}-%`);
+          sQuery = sQuery.eq('user_id', currentUserId); // status table has user_id
+        }
         const fromDateValid = fromDate && !isNaN(new Date(fromDate).getTime());
         const toDateValid = toDate && !isNaN(new Date(toDate).getTime());
 
@@ -560,16 +796,27 @@ function ChatMonitoring({
         const { data: hist } = await query.order('id', { ascending: false });
         const { data: stat } = await sQuery.order('created_at', { ascending: false });
         
-        if (hist) setHistory(hist);
-        if (stat) setStatus(stat);
+        if (hist) {
+          // Normalize history entries so raw and combined session IDs are treated as one session.
+          const normalized = (hist as any[]).map(h => normalizeSessionEntry(h));
+          const filteredNormalized = normalized.filter(h => {
+            if (currentUserId === DEFAULT_USER_ID) return h.user_id === null || h.user_id === DEFAULT_USER_ID;
+            return h.user_id === currentUserId;
+          });
+          setHistory(filteredNormalized as ChatHistory[]);
+        }
+        if (stat) {
+          const normalizedStatus = (stat as any[]).map(s => normalizeSessionEntry(s));
+          setStatus(normalizedStatus as ChatStatus[]);
+        }
       } catch (err) {
         console.error(err);
-      } finally {
+      } finally { 
         setLoading(false);
       }
     }
     fetchData();
-  }, [isDemo, fromDate, toDate]);
+  }, [isDemo, fromDate, toDate, currentUser?.user_id]);
 
   const getThreadStatus = (sessionId: string) => {
     const threadStatuses = status
@@ -613,30 +860,31 @@ function ChatMonitoring({
       setStatus(prev => prev.map(st => st.session_id === sessionId ? { ...st, status: targetStatus } : st));
       return;
     }
+    if (!supabase || !currentUserId) return; // Cannot update without supabase or user
 
     setActionStatusLoading(sessionId);
     try {
       const { data: existingStatus, error: selectError } = await supabase!
         .from('n8n_chat_status')
         .select('*')
-        .eq('session_id', sessionId)
+        .or(sessionQueryCondition(sessionId))
+        .eq('user_id', currentUserId) // Filter by user_id
         .order('created_at', { ascending: false });
 
       if (selectError) throw selectError;
 
       if (existingStatus?.length) {
         const { data: updated, error: updateError } = await supabase!
-          .from('n8n_chat_status')
-          .update({ status: targetStatus, created_at: new Date().toISOString() })
-          .eq('session_id', sessionId)
+          .from('n8n_chat_status').update({ status: targetStatus, created_at: new Date().toISOString() }) // Update existing
+          .or(sessionQueryCondition(sessionId))
+          .eq('user_id', currentUserId)
           .select();
 
         if (updateError) throw updateError;
-        setStatus(prev => prev.map(st => st.session_id === sessionId ? { ...st, status: targetStatus, created_at: new Date().toISOString() } : st));
+        setStatus(prev => prev.map(st => normalizeSessionEntry(st).session_id === sessionId ? { ...st, status: targetStatus, created_at: new Date().toISOString() } : st));
       } else {
         const { data: inserted, error: insertError } = await supabase!
-          .from('n8n_chat_status')
-          .insert([{ session_id: sessionId, status: targetStatus, created_at: new Date().toISOString() }])
+          .from('n8n_chat_status').insert([{ session_id: sessionId, status: targetStatus, created_at: new Date().toISOString(), user_id: currentUserId }]) // Insert new with user_id
           .select();
 
         if (insertError) throw insertError;
@@ -654,30 +902,31 @@ function ChatMonitoring({
       setStatus(prev => prev.map(st => st.session_id === sessionId ? { ...st, status: 'closed' } : st));
       return;
     }
+    if (!supabase || !currentUserId) return; // Cannot update without supabase or user
 
     setActionStatusLoading(sessionId);
     try {
       const { data: existingStatus, error: selectError } = await supabase!
         .from('n8n_chat_status')
         .select('*')
-        .eq('session_id', sessionId)
+        .or(sessionQueryCondition(sessionId))
+        .eq('user_id', currentUserId) // Filter by user_id
         .order('created_at', { ascending: false });
 
       if (selectError) throw selectError;
 
       if (existingStatus?.length) {
         const { data: updated, error: updateError } = await supabase!
-          .from('n8n_chat_status')
-          .update({ status: 'closed', created_at: new Date().toISOString() })
-          .eq('session_id', sessionId)
+          .from('n8n_chat_status').update({ status: 'closed', created_at: new Date().toISOString() }) // Update existing
+          .or(sessionQueryCondition(sessionId))
+          .eq('user_id', currentUserId)
           .select();
 
         if (updateError) throw updateError;
-        setStatus(prev => prev.map(st => st.session_id === sessionId ? { ...st, status: 'closed', created_at: new Date().toISOString() } : st));
+        setStatus(prev => prev.map(st => normalizeSessionEntry(st).session_id === sessionId ? { ...st, status: 'closed', created_at: new Date().toISOString() } : st));
       } else {
         const { data: inserted, error: insertError } = await supabase!
-          .from('n8n_chat_status')
-          .insert([{ session_id: sessionId, status: 'closed', created_at: new Date().toISOString() }])
+          .from('n8n_chat_status').insert([{ session_id: sessionId, status: 'closed', created_at: new Date().toISOString(), user_id: currentUserId }]) // Insert new with user_id
           .select();
 
         if (insertError) throw insertError;
@@ -701,7 +950,7 @@ function ChatMonitoring({
     }
     acc[curr.session_id].messages.push(curr);
     return acc;
-  }, {} as Record<string, { session_id: string, user_id: string, messages: ChatHistory[], last_date: string }>);
+  }, {} as Record<string, { session_id: string, user_id: string | null, messages: ChatHistory[], last_date: string }>);
 
   const threads = Object.values(grouped)
     .filter(t => {
@@ -1077,7 +1326,7 @@ function ChatMonitoring({
   );
 }
 
-function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boolean }) {
+function PromptManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, showDebug: boolean, currentUser: N8nUser | null }) {
   const [prompts, setPrompts] = useState<PromptSetting[]>([]);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -1085,9 +1334,11 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
   const [isCreateCollapsed, setIsCreateCollapsed] = useState(true);
   const [fullscreenMode, setFullscreenMode] = useState<{ id: string | 'new', field: 'content' | 'agent_prompt' } | null>(null);
 
+  const currentUserId = currentUser?.user_id;
+
   useEffect(() => {
     fetchPrompts();
-  }, [isDemo]);
+  }, [isDemo, currentUserId]); // Re-fetch when user changes
 
   async function fetchPrompts() {
     if (isDemo) {
@@ -1095,7 +1346,8 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
       setLoading(false);
       return;
     }
-    const { data } = await supabase!.from('prompt_settings').select('*').order('created_at', { ascending: false });
+    if (!supabase || !currentUserId) return; // Cannot fetch without supabase or user
+    const { data } = await supabase!.from('prompt_settings').select('*').eq('user_id', currentUserId).order('created_at', { ascending: false });
     if (data) setPrompts(data);
     setLoading(false);
   }
@@ -1115,13 +1367,15 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
       setNewPrompt({ name: '', content: '', agent_prompt: '' });
       return;
     }
-    await supabase!.from('prompt_settings').insert([newPrompt]);
+    if (!supabase || !currentUserId) return;
+    await supabase!.from('prompt_settings').insert([{ ...newPrompt, user_id: currentUserId }]); // Insert with user_id
     fetchPrompts();
     setNewPrompt({ name: '', content: '', agent_prompt: '' });
   };
 
   const toggleActive = async (p: PromptSetting) => {
     const newStatus = !p.is_active;
+    if (!supabase || !currentUserId) return; // Cannot update without supabase or user
     
     if (isDemo) {
       setPrompts(prompts.map(pr => {
@@ -1131,13 +1385,13 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
       }));
       return;
     }
-
+    
     if (newStatus) {
       // First deactivate all prompts
-      await supabase!.from('prompt_settings').update({ is_active: false }).neq('id', '00000000-0000-0000-0000-000000000000');
+      await supabase!.from('prompt_settings').update({ is_active: false }).eq('user_id', currentUserId);
     }
     
-    await supabase!.from('prompt_settings').update({ is_active: newStatus }).eq('id', p.id);
+    await supabase!.from('prompt_settings').update({ is_active: newStatus }).eq('id', p.id).eq('user_id', currentUserId); // Update with user_id filter
     fetchPrompts();
   };
 
@@ -1284,7 +1538,7 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
                         <LinkIcon size={12} className="text-indigo-500" /> Draggable Assets
                       </h4>
                       <div className="flex-1 overflow-y-auto max-h-[500px] custom-scrollbar pr-1">
-                        <AssetMiniList isDemo={isDemo} />
+                        <AssetMiniList isDemo={isDemo} currentUser={currentUser} />
                       </div>
                       <p className="text-[9px] text-slate-400 mt-4 leading-relaxed italic">
                         Drag any link to the left text areas to include them.
@@ -1402,7 +1656,7 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
                             if (isDemo) {
                               setPrompts(prompts.map(pr => pr.id === p.id ? { ...pr, content: newVal } : pr));
                             } else {
-                              await supabase!.from('prompt_settings').update({ content: newVal }).eq('id', p.id);
+                              await supabase!.from('prompt_settings').update({ content: newVal }).eq('id', p.id).eq('user_id', currentUserId); // Update with user_id filter
                               fetchPrompts();
                             }
                           }
@@ -1461,7 +1715,7 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
                             if (isDemo) {
                               setPrompts(prompts.map(pr => pr.id === p.id ? { ...pr, agent_prompt: newVal } : pr));
                             } else {
-                              await supabase!.from('prompt_settings').update({ agent_prompt: newVal }).eq('id', p.id);
+                              await supabase!.from('prompt_settings').update({ agent_prompt: newVal }).eq('id', p.id).eq('user_id', currentUserId); // Update with user_id filter
                               fetchPrompts();
                             }
                           }
@@ -1494,7 +1748,7 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
                         <LinkIcon size={12} className="text-indigo-500" /> Draggable Assets
                       </h4>
                       <div className="flex-1 overflow-y-auto max-h-[600px] custom-scrollbar pr-1">
-                        <AssetMiniList isDemo={isDemo} />
+                        <AssetMiniList isDemo={isDemo} currentUser={currentUser} /> {/* Pass currentUser */}
                       </div>
                       <p className="text-[9px] text-slate-400 mt-4 leading-relaxed italic">
                         Drag assets here into the text areas to update.
@@ -1520,6 +1774,7 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
             onClose={() => setFullscreenMode(null)}
             isDemo={isDemo}
             fetchPrompts={fetchPrompts}
+            currentUser={currentUser}
           />
         )}
       </AnimatePresence>
@@ -1530,7 +1785,7 @@ function PromptManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: bool
 }
 
 function FullscreenEditor({ 
-  id, field, prompts, newPrompt, setPrompts, setNewPrompt, onClose, isDemo, fetchPrompts 
+  id, field, prompts, newPrompt, setPrompts, setNewPrompt, onClose, isDemo, fetchPrompts, currentUser 
 }: { 
   id: string, 
   field: 'content' | 'agent_prompt', 
@@ -1540,7 +1795,8 @@ function FullscreenEditor({
   setNewPrompt: any, 
   onClose: () => void,
   isDemo: boolean,
-  fetchPrompts: () => void
+  fetchPrompts: () => void,
+  currentUser: N8nUser | null // Added currentUser prop
 }) {
   const p = id === 'new' ? newPrompt : prompts.find(pr => pr.id === id);
   const value = field === 'content' ? p.content : p.agent_prompt;
@@ -1557,7 +1813,7 @@ function FullscreenEditor({
 
   const handleSave = async () => {
     if (id !== 'new' && !isDemo) {
-      await supabase!.from('prompt_settings').update({ [field]: value }).eq('id', id);
+      await supabase!.from('prompt_settings').update({ [field]: value }).eq('id', id).eq('user_id', currentUser?.user_id); // Update with user_id filter
       fetchPrompts();
     }
     onClose();
@@ -1651,7 +1907,7 @@ function FullscreenEditor({
                 <LinkIcon size={12} className="text-indigo-500" /> Draggable Assets
               </h4>
               <div className="flex-1 overflow-y-auto custom-scrollbar pr-1">
-                <AssetMiniList isDemo={isDemo} />
+                <AssetMiniList isDemo={isDemo} currentUser={currentUser} /> {/* Pass currentUser */}
               </div>
               <p className="text-[9px] text-slate-400 mt-4 leading-relaxed italic">
                 Drag assets directly into the editor.
@@ -1664,19 +1920,24 @@ function FullscreenEditor({
   );
 }
 
-function AssetMiniList({ isDemo }: { isDemo: boolean }) {
+function AssetMiniList({ isDemo, currentUser }: { isDemo: boolean, currentUser: N8nUser | null }) {
   const [assets, setAssets] = useState<CustomerAsset[]>([]);
+  const currentUserId = currentUser?.user_id;
+
   useEffect(() => {
     async function fetchAssets() {
       if (isDemo) {
         setAssets(DEMO_ASSETS);
         return;
       }
-      const { data } = await supabase!.from('n8n_chat_assets').select('*');
+      if (!supabase || !currentUserId) {
+        return; // Cannot fetch without supabase or user
+      }
+      const { data } = await supabase!.from('n8n_chat_assets').select('*').eq('user_id', currentUserId); // Filter by user_id
       if (data) {
         setAssets(data.map(item => ({
           ...item,
-          type: item.type === 'image' ? 'photo' : (item.type === 'link' ? 'video' : item.type)
+          type: item.type === 'image' ? 'photo' : (item.type === 'link' ? 'video' : item.type) // Map DB type to UI type
         })));
       }
     }
@@ -1712,7 +1973,7 @@ function AssetMiniList({ isDemo }: { isDemo: boolean }) {
   );
 }
 
-function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boolean }) {
+function AssetManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, showDebug: boolean, currentUser: N8nUser | null }) {
   const [assets, setAssets] = useState<CustomerAsset[]>([]);
   const [loading, setLoading] = useState(true);
   const [newAsset, setNewAsset] = useState<{name: string, type: 'photo' | 'video', url: string, description: string}>({
@@ -1721,7 +1982,9 @@ function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boole
 
   const [saving, setSaving] = useState(false);
   const [debugData, setDebugData] = useState<any>({ fetch: null, insert: null });
-
+  
+  const currentUserId = currentUser?.user_id;
+  
   useEffect(() => {
     fetchAssets();
   }, [isDemo]);
@@ -1757,6 +2020,10 @@ function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boole
       setLoading(false);
       setDebugData(prev => ({ ...prev, fetch: { mode: 'demo', data: DEMO_ASSETS } }));
       return;
+    }
+    if (!supabase || !currentUserId) {
+      setLoading(false);
+      return; // Cannot fetch without supabase or user
     }
     setLoading(true);
     try {
@@ -1795,6 +2062,11 @@ function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boole
       return;
     }
     
+    if (!supabase || !currentUserId) {
+      setSaving(false);
+      alert('Supabase client not initialized or user not logged in.');
+      return;
+    }
     setSaving(true);
     // Transform GDrive links automatically
     const finalUrl = transformGDriveUrl(newAsset.url);
@@ -1806,7 +2078,8 @@ function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boole
       type: newAsset.type === 'photo' ? 'image' : 'link', 
       url: finalUrl, 
       description: newAsset.description 
-    };
+    }; 
+    const payloadWithUserId = { ...dbPayload, user_id: currentUserId }; // Add user_id to payload
 
     try {
       if (isDemo) {
@@ -1824,8 +2097,8 @@ function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boole
         setDebugData(prev => ({ ...prev, insert: { mode: 'demo', success: true } }));
         return;
       }
-      
-      const { data, error, status, statusText } = await supabase!.from('n8n_chat_assets').insert([dbPayload]).select();
+      // Insert with user_id
+      const { data, error, status, statusText } = await supabase!.from('n8n_chat_assets').insert([payloadWithUserId]).select();
       
       setDebugData(prev => ({ 
         ...prev, 
@@ -1856,6 +2129,7 @@ function AssetManager({ isDemo, showDebug }: { isDemo: boolean, showDebug: boole
       setAssets(assets.filter(a => a.id !== id));
       return;
     }
+    if (!supabase || !currentUserId) return; // Cannot delete without supabase or user
     await supabase!.from('n8n_chat_assets').delete().eq('id', id);
     fetchAssets();
   };
