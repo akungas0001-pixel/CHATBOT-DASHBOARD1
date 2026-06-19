@@ -611,7 +611,9 @@ function DashboardHome({
     >
       <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
-          <h2 className="text-3xl font-bold tracking-tight text-slate-800">Hello, Admin</h2>
+          <h2 className="text-3xl font-bold tracking-tight text-slate-800">
+            Hello, {currentUser?.user_name || 'Admin'}            
+          </h2>
           <p className="text-slate-500 mt-1">Here is what is happening with your chatbot.</p>
         </div>
 
@@ -1353,24 +1355,62 @@ function PromptManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sh
   }
 
   const handleAdd = async () => {
-    if (!newPrompt.name || !newPrompt.content || !newPrompt.agent_prompt) return;
+    if (!newPrompt.name.trim()) {
+      alert('Nama Template harus diisi.');
+      return;
+    }
+    if (!newPrompt.content.trim()) {
+      alert('Knowledge / Data Prompt harus diisi.');
+      return;
+    }
+    // agent_prompt is optional
+
     if (isDemo) {
       const p: PromptSetting = { 
         id: Math.random().toString(), 
         name: newPrompt.name, 
         content: newPrompt.content, 
-        agent_prompt: newPrompt.agent_prompt,
+        agent_prompt: newPrompt.agent_prompt || '',
         is_active: false, 
         created_at: new Date().toISOString() 
       };
       setPrompts([p, ...prompts]);
       setNewPrompt({ name: '', content: '', agent_prompt: '' });
+      setIsCreateCollapsed(true);
       return;
     }
-    if (!supabase || !currentUserId) return;
-    await supabase!.from('prompt_settings').insert([{ ...newPrompt, user_id: currentUserId }]); // Insert with user_id
-    fetchPrompts();
-    setNewPrompt({ name: '', content: '', agent_prompt: '' });
+    if (!supabase) {
+      alert('Koneksi database tidak tersedia.');
+      return;
+    }
+    if (!currentUserId) {
+      alert('User ID tidak ditemukan. Silakan login kembali.');
+      return;
+    }
+
+    try {
+      const { error } = await supabase!
+        .from('prompt_settings')
+        .insert([{ 
+          name: newPrompt.name,
+          content: newPrompt.content,
+          agent_prompt: newPrompt.agent_prompt || '',
+          user_id: currentUserId 
+        }]);
+
+      if (error) {
+        console.error('Failed to save prompt:', error);
+        alert('Gagal menyimpan prompt: ' + error.message);
+      } else {
+        await fetchPrompts();
+        setNewPrompt({ name: '', content: '', agent_prompt: '' });
+        setIsCreateCollapsed(true);
+        alert('Prompt berhasil disimpan!');
+      }
+    } catch (err: any) {
+      console.error('Error during save:', err);
+      alert('Terjadi kesalahan: ' + (err.message || err));
+    }
   };
 
   const toggleActive = async (p: PromptSetting) => {
@@ -1638,8 +1678,16 @@ function PromptManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sh
                           setPrompts(prompts.map(pr => pr.id === p.id ? { ...pr, content: newVal } : pr));
                         }}
                         onBlur={async () => {
-                          if (!isDemo) {
-                            await supabase!.from('prompt_settings').update({ content: p.content }).eq('id', p.id);
+                          if (!isDemo && currentUserId) {
+                            const { error } = await supabase!
+                              .from('prompt_settings')
+                              .update({ content: p.content })
+                              .eq('id', p.id)
+                              .eq('user_id', currentUserId);
+                            if (error) {
+                              console.error('Error auto-saving content:', error);
+                              alert('Gagal menyimpan perubahan: ' + error.message);
+                            }
                           }
                           // Don't auto-close editing on blur if we want a manual "Save" vibe or if dragging
                         }}
@@ -1699,8 +1747,16 @@ function PromptManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sh
                           setPrompts(prompts.map(pr => pr.id === p.id ? { ...pr, agent_prompt: newVal } : pr));
                         }}
                         onBlur={async () => {
-                          if (!isDemo) {
-                            await supabase!.from('prompt_settings').update({ agent_prompt: p.agent_prompt }).eq('id', p.id);
+                          if (!isDemo && currentUserId) {
+                            const { error } = await supabase!
+                              .from('prompt_settings')
+                              .update({ agent_prompt: p.agent_prompt })
+                              .eq('id', p.id)
+                              .eq('user_id', currentUserId);
+                            if (error) {
+                              console.error('Error auto-saving agent_prompt:', error);
+                              alert('Gagal menyimpan perubahan: ' + error.message);
+                            }
                           }
                         }}
                         onDragOver={(e) => e.preventDefault()}
@@ -1813,7 +1869,16 @@ function FullscreenEditor({
 
   const handleSave = async () => {
     if (id !== 'new' && !isDemo) {
-      await supabase!.from('prompt_settings').update({ [field]: value }).eq('id', id).eq('user_id', currentUser?.user_id); // Update with user_id filter
+      const { error } = await supabase!
+        .from('prompt_settings')
+        .update({ [field]: value })
+        .eq('id', id)
+        .eq('user_id', currentUser?.user_id);
+      if (error) {
+        console.error('Error saving in fullscreen:', error);
+        alert('Gagal menyimpan perubahan: ' + error.message);
+        return; // Don't close or fetch if failed
+      }
       fetchPrompts();
     }
     onClose();
