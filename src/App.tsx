@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   BarChart3, 
@@ -2046,13 +2046,77 @@ function AssetManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sho
   });
 
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadName, setUploadName] = useState<string | null>(null);
   const [debugData, setDebugData] = useState<any>({ fetch: null, insert: null });
-  
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const currentUserId = currentUser?.user_id;
-  
+
   useEffect(() => {
     fetchAssets();
   }, [isDemo]);
+
+  // --- Penyimpanan gambar sendiri (Supabase Storage), pengganti Google Drive ---
+  // Link drive.google.com/uc?id=... sering membalas halaman HTML, bukan file gambar,
+  // sehingga WhatsApp gagal mengambilnya. URL dari bucket ini selalu file asli.
+  const STORAGE_BUCKET = 'produk';
+
+  const storagePathFromUrl = (url: string) => {
+    const marker = `/storage/v1/object/public/${STORAGE_BUCKET}/`;
+    const i = url.indexOf(marker);
+    return i === -1 ? null : decodeURIComponent(url.substring(i + marker.length));
+  };
+
+  const handleFileUpload = async (file: File) => {
+    if (!file) return;
+    if (!supabase || !currentUserId) {
+      alert('Belum login / Supabase belum siap.');
+      return;
+    }
+    if (!file.type.startsWith('image/')) {
+      alert('File harus berupa gambar (JPG, PNG, WEBP, atau GIF).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      alert('Ukuran gambar maksimal 10MB.');
+      return;
+    }
+
+    setUploading(true);
+    try {
+      const ext = (file.name.split('.').pop() || 'jpg').toLowerCase();
+      const slug = file.name
+        .replace(/\.[^.]+$/, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'gambar';
+      const path = `${currentUserId}/${Date.now()}-${slug}.${ext}`;
+
+      const { error: upErr } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(path, file, { cacheControl: '3600', upsert: false, contentType: file.type });
+
+      if (upErr) throw upErr;
+
+      const { data: pub } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(path);
+
+      setNewAsset((prev) => ({
+        ...prev,
+        type: 'photo',
+        url: pub.publicUrl,
+        name: prev.name || slug,
+      }));
+      setUploadName(file.name);
+    } catch (err: any) {
+      console.error('Upload gagal:', err);
+      alert(`Upload gagal: ${err.message || 'Unknown error'}`);
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
 
   const transformGDriveUrl = (url: string) => {
     // Standard file/d/ID/view format
@@ -2092,8 +2156,13 @@ function AssetManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sho
     }
     setLoading(true);
     try {
-      const { data, error, status, statusText } = await supabase!.from('n8n_chat_assets').select('*').order('created_at', { ascending: false });
-      
+      // Filter per user_id: tanpa ini, semua nomor WA melihat aset milik nomor lain.
+      const { data, error, status, statusText } = await supabase!
+        .from('n8n_chat_assets')
+        .select('*')
+        .eq('user_id', currentUserId)
+        .order('created_at', { ascending: false });
+
       // Map DB types back to UI types
       const mappedData = data?.map(item => ({
         ...item,
@@ -2180,6 +2249,7 @@ function AssetManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sho
       
       await fetchAssets();
       setNewAsset({ name: '', type: 'photo', url: '', description: '' });
+      setUploadName(null);
       alert('Asset saved successfully!');
     } catch (err: any) {
       console.error('Error saving asset:', err);
@@ -2195,7 +2265,16 @@ function AssetManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sho
       return;
     }
     if (!supabase || !currentUserId) return; // Cannot delete without supabase or user
-    await supabase!.from('n8n_chat_assets').delete().eq('id', id);
+
+    // Ikut hapus filenya dari Storage supaya tidak jadi sampah yang menumpuk.
+    const target = assets.find((a) => a.id === id);
+    const path = target ? storagePathFromUrl(target.url) : null;
+    if (path) {
+      const { error: rmErr } = await supabase.storage.from(STORAGE_BUCKET).remove([path]);
+      if (rmErr) console.error('Gagal hapus file storage:', rmErr);
+    }
+
+    await supabase!.from('n8n_chat_assets').delete().eq('id', id).eq('user_id', currentUserId);
     fetchAssets();
   };
 
@@ -2252,17 +2331,49 @@ function AssetManager({ isDemo, showDebug, currentUser }: { isDemo: boolean, sho
                 </button>
               </div>
             </div>
+            {/* Upload langsung ke storage sendiri - tidak perlu Google Drive lagi */}
             <div>
-              <label className="text-[10px] uppercase font-bold text-slate-400 tracking-[0.15em] block mb-1.5">URL (GDrive / Host)</label>
-              <input 
-                type="text" 
+              <label className="text-[10px] uppercase font-bold text-slate-400 tracking-[0.15em] block mb-1.5">Upload Gambar</label>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                disabled={uploading}
+                onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFileUpload(f); }}
+                className="hidden"
+                id="asset-file-input"
+              />
+              <label
+                htmlFor="asset-file-input"
+                className={cn(
+                  "w-full flex flex-col items-center justify-center gap-1 px-4 py-6 rounded-xl border-2 border-dashed text-center cursor-pointer transition-all",
+                  uploading
+                    ? "border-indigo-300 bg-indigo-50/50 animate-pulse cursor-wait"
+                    : "border-slate-200 bg-slate-50 hover:border-indigo-400 hover:bg-indigo-50/40"
+                )}
+              >
+                <ImageIcon size={18} className="text-indigo-600" />
+                <span className="text-xs font-semibold text-slate-600">
+                  {uploading ? 'Mengunggah...' : (uploadName ? `✓ ${uploadName}` : 'Pilih gambar dari komputer')}
+                </span>
+                <span className="text-[9px] text-slate-400">JPG / PNG / WEBP / GIF · maks 10MB</span>
+              </label>
+            </div>
+
+            <div>
+              <label className="text-[10px] uppercase font-bold text-slate-400 tracking-[0.15em] block mb-1.5">
+                URL <span className="normal-case tracking-normal font-normal text-slate-400">(terisi otomatis setelah upload)</span>
+              </label>
+              <input
+                type="text"
                 placeholder="https://..."
                 className="w-full px-4 py-2.5 bg-slate-50 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/10 focus:border-indigo-500/50 text-sm transition-all font-mono"
                 value={newAsset.url}
-                onChange={(e) => setNewAsset({ ...newAsset, url: e.target.value })}
+                onChange={(e) => { setNewAsset({ ...newAsset, url: e.target.value }); setUploadName(null); }}
               />
               <p className="text-[9px] text-slate-400 mt-1 italic leading-tight">
-                Google Drive links will be automatically transformed for the bot.
+                Disarankan pakai tombol upload di atas. Link Google Drive masih bisa ditempel, tapi
+                sering gagal diambil WhatsApp karena membalas halaman HTML, bukan file gambar.
               </p>
             </div>
             <div>
